@@ -106,7 +106,7 @@ export default function DashboardLibraryPage() {
   }, [docs]);
 
   const handleDeleteDocument = async (documentId: string) => {
-    if (!confirm("Är du säker på att du vill ta bort detta dokument? Detta kan inte ångras.")) {
+    if (!confirm("Är du Säker på att du vill ta bort detta dokument? Detta kan inte ångras.")) {
       return;
     }
 

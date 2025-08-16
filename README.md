@@ -48,3 +48,18 @@ Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/bui
 - Supabase migrations:
   - `supabase/migrations/20250818_bm25_chunks.sql` adds tsvector columns, indexes, and RPC `match_chunks_bm25`.
 - Logging (RAG_V2): `dense_top`, `lexical_top`, `rrf_merged`, `rerank_in`, `rerank_out`, `final_used_sources`, `guard_mode`.
+
+## Hybrid Search (dense + FTS)
+
+Env flags:
+- USE_HYBRID=true
+- HYBRID_RRF_K=60
+- HYBRID_MATCH_COUNT=30
+
+Database changes (see `supabase/migrations/20250819_hybrid_search.sql`):
+- `chunks.tsv` tsvector column + trigger and GIN index
+- RPC `public.hybrid_match_chunks(query_text text, query_embedding vector, match_count int default 20, rrf_k int default 60)`
+
+API:
+- `/api/ask` uses hybrid RPC when `USE_HYBRID=true` with fallback to `match_chunks`.
+- Output remains structured JSON with `answer`, `sources`, `confidence` (Säker|Osäker).

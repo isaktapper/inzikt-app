@@ -273,6 +273,9 @@ export async function POST(req: NextRequest) {
 		// KV-lookup före RAG via feature flag (only if RAG_V2 is off, to keep v2 agnostic)
 		const RAG_V2 = String(process.env.RAG_V2 || 'false').toLowerCase() === 'true';
 		const ENABLE_KV = !RAG_V2 && String(process.env.ENABLE_KV_LOOKUP || 'true').toLowerCase() === 'true';
+ 		const USE_HYBRID = String(process.env.USE_HYBRID || 'true').toLowerCase() === 'true';
+ 		const HYBRID_RRF_K = Number(process.env.HYBRID_RRF_K || 60);
+ 		const HYBRID_MATCH_COUNT = Number(process.env.HYBRID_MATCH_COUNT || 30);
 		if (ENABLE_KV) {
 			const kv = await kvLookup(orgId!, question, supabase);
 			if (kv && kv.facts && kv.facts.length > 0) {
@@ -317,8 +320,15 @@ export async function POST(req: NextRequest) {
 
 		// V2 branch: fully new hybrid retrieval + LLM rerank
 		if (RAG_V2) {
-			// Subquery + hybrid retrieval
-			const { items: hybridItems, logs: hybridLogs } = await subqueryHybridRetrieve({ supabase, openai, original: question, translate: true });
+			// Subquery + hybrid retrieval with configurable parameters
+			const { items: hybridItems, logs: hybridLogs } = await subqueryHybridRetrieve({ 
+				supabase, 
+				openai, 
+				original: question, 
+				translate: true,
+				matchCount: HYBRID_MATCH_COUNT,
+				rrfK: HYBRID_RRF_K
+			});
 			const rankedInput = hybridItems.slice(0, 30).map(it => ({ id: it.id, document_id: it.document_id, title: it.title, content: it.content, score: it.score, location: it.location }));
 			const reranked = await rerankWithLLM_V2({ openai, items: rankedInput, query: question, model: process.env.CHAT_MODEL || 'gpt-4o-mini', topNIn: 30, topNOut: 12 });
 
@@ -327,7 +337,7 @@ export async function POST(req: NextRequest) {
 			const chunkIds = finalChunks.map(c => c.id);
 			const { data: mdRows } = await supabase.from('chunks').select('id, metadata').in('id', chunkIds as string[]);
 			const mdById: Record<string, Record<string, unknown>> = {};
-			(mdRows as Array<{ id: string; metadata: Record<string, unknown> }> | null || []).forEach(r => { mdById[r.id] = (r.metadata as Record<string, unknown>) || {}; });
+			(mdRows as Array<{ id: string; metadata: Record<string, unknown> } | null> || []).forEach(r => { if (r) mdById[r.id] = (r.metadata as Record<string, unknown>) || {}; });
 			const sourcesIndex: SourceIndex = {};
 			const context = finalChunks.map((chunk, i) => {
 				const md = mdById[chunk.id] || {};
@@ -340,13 +350,13 @@ export async function POST(req: NextRequest) {
 				const headerBits = [`${sourceId}`, `doc_id=${chunk.document_id}`, `title="${chunk.title}"`];
 				if (typeof page === 'number') headerBits.push(`page=${page}`);
 				if (typeof rowNo === 'number') headerBits.push(`row=${rowNo}`);
-				if (heading) headerBits.push(`heading="${heading.replace(/"/g,'\"')}"`);
+				if (heading) headerBits.push(`heading="${heading.replace(/"/g,'\\"')}"`);
 				return `[${headerBits.join('|')}]
  ${chunk.content.slice(0, 2000)}`;
 			}).join('\n\n');
 
 			const allowedIds = Object.keys(sourcesIndex);
-			const sys = `Svara på samma språk som frågan. Använd ENDAST informationen i kontexten. Hitta aldrig på innehåll.\n\nUTDATAFORMAT (strikt JSON):\n{\n  "answer_md": "string",\n  "used_sources": ["S1"],\n  "low_confidence": false\n}\n\nREGLER:\n- used_sources måste vara en delmängd av: ${allowedIds.join(', ')}\n- Om kontext finns måste used_sources ha minst ett ID.\n- Returnera enbart JSON.`;
+			const sys = `Svara på samma språk som frågan. Använd ENDAST informationen i kontexten. Hitta aldrig på innehåll.\n\nUTDATAFORMAT (strikt JSON):\n{\n  "answer_md": "string",\n  "used_sources": ["S1"],\n  "confidence": "Säker"|"Osäker"\n}\n\nREGLER:\n- used_sources måste vara en delmängd av: ${allowedIds.join(', ')}\n- Om kontext finns måste used_sources ha minst ett ID.\n- Om du anger någon källa i used_sources, sätt confidence till "Säker"; annars "Osäker".\n- Returnera enbart JSON.`;
 
 			const resp = await openai.chat.completions.create({
 				model: process.env.CHAT_MODEL || 'gpt-4o-mini',
@@ -357,19 +367,19 @@ export async function POST(req: NextRequest) {
 				]
 			});
 			const raw = resp.choices[0]?.message?.content || '';
-			let parsed: { answer_md?: string; used_sources?: string[]; low_confidence?: boolean } = {};
+			let parsed: { answer_md?: string; used_sources?: string[]; confidence?: string } = {};
 			try { parsed = JSON.parse(raw); } catch { parsed = {}; }
 			const allAllowed = new Set<string>(Object.keys(sourcesIndex));
 			const requested = Array.isArray(parsed.used_sources) ? parsed.used_sources.filter(id => typeof id === 'string') : [];
 			let validUsed = requested.filter(id => allAllowed.has(id));
 			let answerText = typeof parsed.answer_md === 'string' ? parsed.answer_md : '';
-			let lowConfidence = !!parsed.low_confidence;
+			let confidenceStr: 'Säker' | 'Osäker' = validUsed.length > 0 ? 'Säker' : (parsed.confidence === 'Osäker' ? 'Osäker' : 'Osäker');
 
 			// Guard: forced-citation if context exists but used_sources empty
 			if (finalChunks.length >= 1 && validUsed.length === 0) {
 				const rescueContext = finalChunks.slice(0, 3).map((chunk, i) => `[S${i + 1}] ${chunk.content.slice(0, 1200)}`).join('\n\n');
 				const rescueAllowed = finalChunks.slice(0, 3).map((_, i) => `S${i + 1}`);
-				const guardPrompt = `Extrahera svaret endast från kontexten. Returnera strikt JSON. Om något är relevant, välj minst "S1" i used_sources.\n\nSchema:\n{"answer_md":"string","used_sources":["S1"],"low_confidence":true}`;
+				const guardPrompt = `Extrahera svaret endast från kontexten. Returnera strikt JSON. Om något är relevant, välj minst "S1" i used_sources.\n\nSchema:\n{"answer_md":"string","used_sources":["S1"],"confidence":"Osäker"}`;
 				try {
 					const g = await openai.chat.completions.create({ model: process.env.CHAT_MODEL || 'gpt-4o-mini', temperature: 0, messages: [ { role: 'system', content: guardPrompt }, { role: 'user', content: `Fråga: ${question}\n\nKontext:\n${rescueContext}` } ] });
 					const gRaw = g.choices[0]?.message?.content || '';
@@ -377,7 +387,7 @@ export async function POST(req: NextRequest) {
 					if (gParsed?.answer_md && Array.isArray(gParsed?.used_sources) && gParsed.used_sources.length > 0) {
 						answerText = gParsed.answer_md;
 						validUsed = gParsed.used_sources.filter((id: string) => rescueAllowed.includes(id));
-						lowConfidence = true;
+						confidenceStr = 'Osäker';
 					}
 				} catch {}
 				if (validUsed.length === 0) {
@@ -393,7 +403,7 @@ export async function POST(req: NextRequest) {
 					if (sentences.length) {
 						answerText = `(osäkert)\n` + sentences.map(s=>`- ${s}`).join('\n');
 						validUsed = ['S1'];
-						lowConfidence = true;
+						confidenceStr = 'Osäker';
 					}
 				}
 			}
@@ -406,20 +416,11 @@ export async function POST(req: NextRequest) {
 			if (sources.length === 0 && Object.keys(sourcesIndex).length > 0) {
 				const firstId = Object.keys(sourcesIndex)[0]; const s = sourcesIndex[firstId];
 				sources = [{ idx: 1, title: s.title, documentId: s.doc_id, preview: '', location: s.part }];
-				lowConfidence = true;
+				confidenceStr = 'Osäker';
 				if (!(answerText||'').trim()) answerText = '(osäkert) Hittade relevant källa, men svaret kunde inte genereras.';
 			}
 
-			// Persist memory with small vector set to null (or reuse small if available separately)
-			const { data: savedQuestion } = await supabase
-				.from('org_question_memory')
-				.insert({ org_id: orgId, created_by: user.id, question_text: question, answer_md: answerText, source_ids: sources.map(s=>({ idx: s.idx, title: s.title, documentId: s.documentId, location: s.location })), embedding: null, helpful_count: 0, unhelpful_count: 0 })
-				.select('id')
-				.single();
-
-			await saveChatHistory({ userId: user.id, orgId: orgId!, question, normalizedQuestion: question, answer: answerText, sourceRefs: sources.map(s=>({ idx: s.idx, title: s.title, documentId: s.documentId, location: s.location })) }, req);
-
-			const apiResponse = { answer: answerText, sources, answerId: savedQuestion?.id, isReused: false, metrics: { ...hybridLogs, rerank_in: rankedInput.slice(0,5).map(r=>r.id), rerank_out: finalChunks.map(c=>c.id), final_used_sources: sources.map(s=>s.idx), guard_mode: validUsed.length ? 'hit' : 'deterministic' } } as const;
+			const apiResponse = { answer: answerText, sources, confidence: (validUsed.length>0 ? 'Säker' : confidenceStr), answerId: undefined, isReused: false, metrics: { ...hybridLogs, rerank_in: rankedInput.slice(0,5).map(r=>r.id), rerank_out: finalChunks.map(c=>c.id), final_used_sources: sources.map(s=>s.idx), guard_mode: validUsed.length ? 'hit' : 'deterministic' } } as const;
 			return NextResponse.json(apiResponse, { headers: res.headers });
 		}
 
@@ -468,7 +469,7 @@ export async function POST(req: NextRequest) {
 				const reusedSourceRefs: unknown[] = Array.isArray(bestMatch.source_ids) ? (bestMatch.source_ids as unknown[]) : [];
 				await saveChatHistory({ userId: user.id, orgId: orgId, question, normalizedQuestion: question, answer: bestMatch.answer_md, sourceRefs: reusedSourceRefs }, req);
 				
-				const reusedResponse = { answer: bestMatch.answer_md, sources: reusedSourceRefs, answerId: newQuestion?.id, isReused: true };
+				const reusedResponse = { answer: bestMatch.answer_md, sources: reusedSourceRefs, answerId: newQuestion?.id, isReused: true, confidence: (Array.isArray(reusedSourceRefs) && reusedSourceRefs.length > 0) ? 'Säker' : 'Osäker' };
 				console.log("REUSED RESPONSE:", reusedResponse);
 				
 				return NextResponse.json(reusedResponse, { headers: res.headers });
@@ -503,12 +504,28 @@ export async function POST(req: NextRequest) {
 		// Helpers
 		type RpcChunksResult = { data: RPCMatch[] | null; error: { message?: string } | null };
 
-		async function rpcMatchChunks(embeddingVec: number[]): Promise<RpcChunksResult> {
+		async function rpcMatchChunks(embeddingVec: number[], queryText: string): Promise<RpcChunksResult> {
+			if (USE_HYBRID) {
+				// Hybrid RPC combines dense + FTS, fallback to legacy if empty/error
+				const { data: hybrid, error: hybridErr } = await supabase.rpc('hybrid_match_chunks', {
+					query_text: queryText,
+					query_embedding: embeddingVec,
+					match_count: HYBRID_MATCH_COUNT,
+					rrf_k: HYBRID_RRF_K
+				}) as unknown as { data: Array<{ id?: string; document_id: string; title: string; content: string; distance?: number; ts_rank?: number; fused_score?: number }> | null; error: { message?: string } | null };
+				if (hybridErr) {
+					console.warn('hybrid_match_chunks RPC error, falling back to match_chunks:', hybridErr);
+				} else if ((hybrid || []).length > 0) {
+					// Map to RPCMatch-like with distance approximated if missing; include fused_score in logs downstream via score
+					const mapped = (hybrid || []).map((r) => ({ id: r.id, document_id: r.document_id, title: r.title, content: r.content, distance: typeof r.distance === 'number' ? r.distance : 0.5, score: typeof r.fused_score === 'number' ? Math.max(0, Math.min(1, r.fused_score)) : (typeof r.ts_rank === 'number' ? Math.max(0, Math.min(1, r.ts_rank)) : 0.5) }));
+					return { data: mapped as unknown as RPCMatch[], error: null } as RpcChunksResult;
+				}
+			}
 			const result = await supabase.rpc('match_chunks', { query_embedding: embeddingVec, match_count: RAG_MMR_K }) as RpcChunksResult;
 			return result;
 		}
 
-		async function retrieveFor(subQs: string[]): Promise<{ allChunks: MatchChunk[]; bestRaw: MatchChunk | null; bestScore: number }>{
+		async function retrieveFor(subQs: string[], originalText: string): Promise<{ allChunks: MatchChunk[]; bestRaw: MatchChunk | null; bestScore: number }>{
 			const localAll: MatchChunk[] = [];
 			const seen = new Set<string>();
 			let bestRaw: MatchChunk | null = null;
@@ -517,17 +534,27 @@ export async function POST(req: NextRequest) {
 			for (let i = 0; i < subQs.length; i++) {
 				// Use configured embedding model
 				const subEmb = (await openai.embeddings.create({ model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small', input: subQs[i] })).data[0].embedding as number[];
-				const { data: subMatches, error: rpcErr } = await rpcMatchChunks(subEmb);
+				const { data: subMatches, error: rpcErr } = await rpcMatchChunks(subEmb, originalText || subQs[i]);
 				if (rpcErr) { console.error(`match_chunks RPC error for sub-question ${i}:`, rpcErr); }
 				if (!subMatches || subMatches.length === 0) continue;
 
 				// Normalize scores/distances
-				const normalizedMatches = (subMatches as RPCMatch[]).map((match: RPCMatch): MatchChunk => {
+				const normalizedMatches = (subMatches as RPCMatch[]).map((match: RPCMatch, idx: number): MatchChunk => {
 					let score: number; let distance: number;
-					if (match.score !== undefined) { score = match.score; distance = 1 - match.score; }
-					else if (match.distance !== undefined) { distance = match.distance; score = Math.max(0, 1 - match.distance); }
-					else { console.warn('No score or distance found, using fallback'); score = 0.6; distance = 0.4; }
-					return { id: match.id || match.document_id || `chunk_${Math.random()}`, document_id: match.document_id, title: match.title, content: match.content, distance, score, location: match.location };
+					if (USE_HYBRID && match.score !== undefined) { // when hybrid, score represents fused_score normalized above
+						score = match.score;
+						distance = (match.distance !== undefined) ? match.distance : (1 - Math.min(0.95, Math.max(0.05, score)));
+					} else if (match.score !== undefined) { // legacy path
+						score = match.score;
+						distance = 1 - match.score;
+					} else if (match.distance !== undefined) {
+						distance = match.distance;
+						score = Math.max(0, 1 - match.distance);
+					} else {
+						console.warn('No score or distance found, using fallback');
+						score = 0.6; distance = 0.4;
+					}
+					return { id: match.id || match.document_id || `chunk_${i}_${idx}`, document_id: match.document_id, title: match.title, content: match.content, distance, score, location: match.location };
 				});
 
 				// Track best raw
@@ -594,8 +621,8 @@ export async function POST(req: NextRequest) {
 			return { allChunks: localAll, bestRaw, bestScore };
 		}
 
-		const originalSet = await retrieveFor(subQuestions);
-		const englishSet = await retrieveFor(subQuestionsEN);
+		const originalSet = await retrieveFor(subQuestions, question);
+		const englishSet = await retrieveFor(subQuestionsEN, questionEN);
 		const useEnglish = englishSet.bestScore > originalSet.bestScore;
 		const chosenAll = useEnglish ? englishSet.allChunks : originalSet.allChunks;
 		const chosenBestRaw = useEnglish ? englishSet.bestRaw : originalSet.bestRaw;
@@ -603,7 +630,7 @@ export async function POST(req: NextRequest) {
 		console.log('Total merged chunks before rerank:', chosenAll.length);
 
 		if (chosenAll.length === 0) {
-			const noResultAnswer = 'Jag hittar inget relevant i dina dokument för den här frågan.';
+			const noResultAnswer = 'Det finns ingen information i dina dokument om detta.';
 			const { data: savedQuestion } = await supabase
 				.from('org_question_memory')
 				.insert({ org_id: orgId, created_by: user.id, question_text: question, answer_md: noResultAnswer, source_ids: [], embedding: memoryEmbeddingVec, helpful_count: 0, unhelpful_count: 0 })
@@ -611,7 +638,7 @@ export async function POST(req: NextRequest) {
 				.single();
 			await saveChatHistory({ userId: user.id, orgId: orgId, question: question, normalizedQuestion: question, answer: noResultAnswer, sourceRefs: [] }, req);
 			
-			const noResultResponse = { answer: noResultAnswer, sources: [], answerId: savedQuestion?.id, isReused: false };
+			const noResultResponse = { answer: noResultAnswer, sources: [], answerId: savedQuestion?.id, isReused: false, confidence: 'Osäker' };
 			console.log("NO RESULTS RESPONSE:", noResultResponse);
 			
 			return NextResponse.json(noResultResponse, { headers: res.headers });
@@ -745,7 +772,7 @@ export async function POST(req: NextRequest) {
 		{
 		  "answer_md": "string (markdown)",
 		  "used_sources": ["S1","S3"],
-		  "low_confidence": false
+		  "confidence": "Säker"|"Osäker"
 		}
 
 		KRITISKA REGLER:
@@ -754,20 +781,20 @@ export async function POST(req: NextRequest) {
 		- ${hasChunks ? 'OBLIGATORISKT: Det finns kontext tillgänglig, därför MÅSTE used_sources innehålla minst ett S-id (ex. ["S1"]). Välj den mest relevanta källan.' : 'Om ingen kontext finns, lämna used_sources som tom lista.'}
 		- Om kontext innehåller instruktioner/steg som rimligen besvarar frågan: svara kort och konkret med punktlista, och ange minst en källa. Ange INTE att information saknas om kontexten uppenbart täcker frågan.
 		- Skriv aldrig att information saknas om du hittar tydliga instruktioner i kontexten.
-		- Om Low-confidence är true: inled answer_md med en kort osäkerhetsnotis (t.ex. "(osäkert)") och var extra försiktig.
+		- Sätt "confidence" till "Säker" när du anger minst en källa i used_sources, annars "Osäker".
 		- Returnera ENDAST valid JSON enligt schemat ovan. Ingen extra text, inga code fences.
 
 		EXEMPEL:
 		Fråga: "Hur döljer jag en leverantör?"
 		Kontext: "[S1] Hide suppliers: Go to admin panel, select supplier, click Unpublished status"
-		Svar: {"answer_md": "För att dölja en leverantör:\n- Gå till adminpanelen\n- Välj leverantören\n- Klicka på 'Unpublished' status", "used_sources": ["S1"], "low_confidence": false}`;
+		Svar: {"answer_md": "För att dölja en leverantör:\n- Gå till adminpanelen\n- Välj leverantören\n- Klicka på 'Unpublished' status", "used_sources": ["S1"], "confidence": "Säker"}`;
 
 		const resp = await openai.chat.completions.create({
 			model: process.env.CHAT_MODEL || 'gpt-4o-mini',
 			temperature: 0.2,
 			messages: [
 				{ role: 'system', content: sys },
-				{ role: 'user', content: `Originalfråga: ${question}\n\nLow-confidence: ${lowConfidence ? 'true' : 'false'}\n\nTillåtna käll-ID:n: ${allowedIds.join(', ')}\n\nDelfrågor: ${subQuestions.join('; ')}\n\nTextutdrag:\n${context}` },
+				{ role: 'user', content: `Originalfråga: ${question}\n\nTillåtna käll-ID:n: ${allowedIds.join(', ')}\n\nDelfrågor: ${subQuestions.join('; ')}\n\nTextutdrag:\n${context}` },
 			],
 		});
 
@@ -775,7 +802,7 @@ export async function POST(req: NextRequest) {
 		const raw = resp.choices[0]?.message?.content || '';
 		console.log("RAW LLM RESPONSE:", raw);
 		
-		let parsed: { answer_md?: string; used_sources?: string[]; low_confidence?: boolean } = {};
+		let parsed: { answer_md?: string; used_sources?: string[]; confidence?: string } = {};
 		try {
 			parsed = JSON.parse(raw);
 		} catch {
@@ -787,7 +814,7 @@ export async function POST(req: NextRequest) {
 		// Guard: only keep valid allowed IDs
 		let validUsed = requested.filter(id => allAllowed.has(id));
 		let answerText = typeof parsed.answer_md === 'string' ? parsed.answer_md : '';
-		lowConfidence = lowConfidence || parsed.low_confidence || false;
+		let confidenceStr: 'Säker' | 'Osäker' = validUsed.length > 0 ? 'Säker' : (parsed.confidence === 'Osäker' ? 'Osäker' : 'Osäker');
 
 		// RESCUE MODE: Check if LLM denied answering despite having chunks
 		const isDenialPattern = /ingen information|hittar inte|kan inte besvara|inte tillräckligt|otydlig|kan inte hitta|information saknas/i;
@@ -806,14 +833,14 @@ export async function POST(req: NextRequest) {
 			const rescueAllowedIds = topChunks.map((_, i) => `S${i + 1}`);
 			const rescueSystemPrompt = `Du är en svensk assistent. Extrahera ENDAST konkreta steg som besvarar frågan från kontexten.
 
-			UTDATAFORMAT (obligatoriskt JSON):
-			{
-			  "answer_md": "string",
-			  "used_sources": ["S1"],
-			  "low_confidence": true
-			}
+		UTDATAFORMAT (obligatoriskt JSON):
+		{
+		  "answer_md": "string",
+		  "used_sources": ["S1"],
+		  "confidence": "Osäker"
+		}
 
-			STRIKT REGEL: Om några steg/instruktioner finns i kontexten, skriv dem som punktlista på svenska och sätt used_sources till minst ["S1"]. Tillåtna ID:n: ${rescueAllowedIds.join(', ')}.`;
+		STRIKT REGEL: Om några steg/instruktioner finns i kontexten, skriv dem som punktlista på svenska och sätt used_sources till minst ["S1"]. Tillåtna ID:n: ${rescueAllowedIds.join(', ')}.`;
 
 			try {
 				const rescueResp = await openai.chat.completions.create({
@@ -834,7 +861,7 @@ export async function POST(req: NextRequest) {
 					if (rescueParsed.answer_md && rescueParsed.used_sources && rescueParsed.used_sources.length > 0) {
 						answerText = rescueParsed.answer_md;
 						validUsed = rescueParsed.used_sources.filter(id => rescueAllowedIds.includes(id));
-						lowConfidence = true;
+						confidenceStr = 'Osäker';
 						console.log("RESCUE MODE SUCCESS: Used forced citation response");
 					}
 				} catch {
@@ -869,7 +896,7 @@ export async function POST(req: NextRequest) {
 				if (extractedSteps.length > 0) {
 					answerText = `(osäkert) Baserat på tillgänglig information:\n${extractedSteps.map(step => `- ${step}`).join('\n')}`;
 					validUsed = ['S1'];
-					lowConfidence = true;
+					confidenceStr = 'Osäker';
 					console.log("RESCUE MODE SUCCESS: Used deterministic extraction");
 				}
 			}
@@ -900,7 +927,7 @@ export async function POST(req: NextRequest) {
 			const firstId = Object.keys(sourcesIndex)[0]; // 'S1'
 			const s = sourcesIndex[firstId];
 			sources = [{ idx: 1, title: s.title, documentId: s.doc_id, preview: '', location: s.part }];
-			lowConfidence = true;
+			confidenceStr = 'Osäker';
 			if (!(finalAnswer || '').trim()) {
 				finalAnswer = '(osäkert) Hittade relevant källa, men svaret kunde inte genereras.';
 			}
@@ -909,7 +936,7 @@ export async function POST(req: NextRequest) {
 		// Ensure we always have an answer text if we have sources
 		if (sources.length > 0 && !(finalAnswer || '').trim()) {
 			finalAnswer = '(osäkert) Relevant information hittades, men svaret kunde inte formuleras korrekt.';
-			lowConfidence = true;
+			confidenceStr = 'Osäker';
 		}
 
 		console.log('Final chunks count:', finalChunks.length);
@@ -957,7 +984,8 @@ export async function POST(req: NextRequest) {
 			answer: finalAnswer, 
 			sources,
 			answerId: savedQuestion?.id,
-			isReused: false
+			isReused: false,
+			confidence: (sources.length > 0 && validUsed.length > 0) ? 'Säker' : confidenceStr
 		};
 		
 		// Validation check
@@ -978,6 +1006,63 @@ export async function POST(req: NextRequest) {
 			sourcesCount: apiResponse.sources?.length || 0,
 			sourcesIsArray: Array.isArray(apiResponse.sources)
 		});
+		
+		// Check if client wants streaming
+		const isStreamRequest = req.headers.get('accept')?.includes('text/stream');
+		
+		if (isStreamRequest) {
+			// Create a streaming response
+			const encoder = new TextEncoder();
+			const stream = new ReadableStream({
+				start(controller) {
+					// Send the answer in chunks to simulate streaming
+					const answer = apiResponse.answer;
+					const chunkSize = Math.max(1, Math.floor(answer.length / 20)); // Split into ~20 chunks
+					let currentIndex = 0;
+					
+					const sendChunk = () => {
+						if (currentIndex >= answer.length) {
+							// Send final metadata
+							const finalData = {
+								sources: apiResponse.sources,
+								answerId: apiResponse.answerId,
+								isReused: apiResponse.isReused,
+								confidence: apiResponse.confidence,
+								complete: true
+							};
+							controller.enqueue(encoder.encode(`data: ${JSON.stringify(finalData)}\n\n`));
+							controller.close();
+							return;
+						}
+						
+						const chunk = answer.slice(currentIndex, currentIndex + chunkSize);
+						currentIndex += chunkSize;
+						
+						const data = {
+							chunk,
+							complete: false
+						};
+						
+						controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+						
+						// Schedule next chunk with a small delay to simulate real streaming
+						setTimeout(sendChunk, 50);
+					};
+					
+					// Start sending chunks
+					sendChunk();
+				}
+			});
+			
+			return new Response(stream, {
+				headers: {
+					...res.headers,
+					'Content-Type': 'text/stream',
+					'Cache-Control': 'no-cache',
+					'Connection': 'keep-alive'
+				}
+			});
+		}
 		
 		return NextResponse.json(apiResponse, { headers: res.headers });
 	} catch (e: unknown) {

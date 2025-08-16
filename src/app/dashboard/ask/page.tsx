@@ -8,6 +8,7 @@ import { AIInputField } from "@/components/ui/ai-input";
 import { useChatHistory } from "@/hooks/useChatHistory";
 import { SourceChip, type SourceRef } from '@/components/source/source-chip';
 import { SourceViewer } from '@/components/source/source-viewer';
+import LoadingMessage from '@/components/LoadingMessage';
 
 type Source = { 
   idx: number;
@@ -26,6 +27,7 @@ type Message = {
   answerId?: string; // För feedback på svar
   isReused?: boolean; // Om svaret återanvänts från tidigare
   originalQuestion?: string; // Ursprungsfrågan för feedback
+  confidence?: "Säker" | "Osäker"; // visning i UI istället för procentskala
 };
 
 export default function DashboardAskPage() {
@@ -151,37 +153,135 @@ export default function DashboardAskPage() {
     }
 
     try {
-      const json = await fetchJson<{ answer: string; sources: Source[]; answerId?: string; isReused?: boolean }>("/api/ask", {
+      // Try streaming first
+      const response = await fetch("/api/ask", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { 
+          "content-type": "application/json",
+          "accept": "text/stream"
+        },
         body: JSON.stringify({ question: questionText, topK: 6 })
       });
 
-      console.log("FRONTEND RECEIVED RESPONSE:", json);
-      console.log("Answer text:", json.answer);
-      console.log("Sources:", json.sources);
+      if (response.headers.get('content-type')?.includes('text/stream')) {
+        // Handle streaming response
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+        
+        const reader = response.body?.getReader();
+        const decoder = new TextDecoder();
+        
+        let assistantMessage: Message | null = null;
+        let streamingContent = "";
+        let hasStartedStreaming = false;
 
-      // Add assistant message
-      const assistantMessage: Message = {
-        id: `assistant-${messageId}`,
-        type: "assistant",
-        content: json.answer,
-        sources: json.sources || [],
-        timestamp: new Date(),
-        answerId: json.answerId,
-        isReused: json.isReused,
-        originalQuestion: questionText,
-      };
-      
-      setMessages(prev => [...prev, assistantMessage]);
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
 
-      // Uppdatera chat history efter ett nytt svar
-      setTimeout(() => {
-        refetchHistory();
-      }, 1000);
+            const chunk = decoder.decode(value);
+            const lines = chunk.split('\n');
+            
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                try {
+                  const data = JSON.parse(line.slice(6));
+                  
+                                     if (data.complete) {
+                     // Final metadata received
+                     if (assistantMessage) {
+                       setMessages(prev => prev.map(msg => 
+                         msg.id === assistantMessage!.id 
+                           ? { 
+                               ...msg, 
+                               sources: data.sources || [],
+                               answerId: data.answerId,
+                               isReused: data.isReused,
+                               confidence: data.confidence || (data.sources && data.sources.length > 0 ? "Säker" : "Osäker")
+                             }
+                           : msg
+                       ));
+                     }
+                     setLoading(false);
+                     setError(null); // Clear any previous errors
+                     
+                     // Uppdatera chat history efter ett nytt svar
+                     setTimeout(() => {
+                       refetchHistory();
+                     }, 1000);
+                   } else if (data.error) {
+                     // Handle streaming error
+                     setError(data.error);
+                     setLoading(false);
+                   } else if (data.chunk) {
+                    // Streaming content chunk
+                    streamingContent += data.chunk;
+                    
+                    if (!hasStartedStreaming) {
+                      // First chunk received - immediately replace loading state
+                      hasStartedStreaming = true;
+                      setLoading(false);
+                      
+                      assistantMessage = {
+                        id: `assistant-${messageId}`,
+                        type: "assistant",
+                        content: streamingContent,
+                        sources: [],
+                        timestamp: new Date(),
+                        originalQuestion: questionText,
+                        confidence: "Osäker",
+                      };
+                      
+                      setMessages(prev => [...prev, assistantMessage!]);
+                    } else {
+                      // Update existing message with new content
+                      setMessages(prev => prev.map(msg => 
+                        msg.id === `assistant-${messageId}` 
+                          ? { ...msg, content: streamingContent }
+                          : msg
+                      ));
+                    }
+                  }
+                } catch (e) {
+                  console.error('Error parsing streaming data:', e);
+                }
+              }
+            }
+          }
+        }
+      } else {
+        // Fallback to non-streaming response
+        const json = await response.json() as { answer: string; sources: Source[]; answerId?: string; isReused?: boolean; confidence?: "Säker" | "Osäker" };
+
+        console.log("FRONTEND RECEIVED RESPONSE:", json);
+        console.log("Answer text:", json.answer);
+        console.log("Sources:", json.sources);
+
+        // Add assistant message
+        const assistantMessage: Message = {
+          id: `assistant-${messageId}`,
+          type: "assistant",
+          content: json.answer,
+          sources: json.sources || [],
+          timestamp: new Date(),
+          answerId: json.answerId,
+          isReused: json.isReused,
+          originalQuestion: questionText,
+          confidence: json.confidence || (json.sources && json.sources.length > 0 ? "Säker" : "Osäker"),
+        };
+        
+        setMessages(prev => [...prev, assistantMessage]);
+        setLoading(false);
+
+        // Uppdatera chat history efter ett nytt svar
+        setTimeout(() => {
+          refetchHistory();
+        }, 1000);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Någonting gick fel");
-    } finally {
       setLoading(false);
     }
   }
@@ -271,6 +371,13 @@ export default function DashboardAskPage() {
                       <div className="whitespace-pre-wrap leading-relaxed text-sm">
                         {message.content}
                       </div>
+                      {message.type === "assistant" && message.confidence && (
+                        <div className="mt-2">
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium border ${message.confidence === 'Säker' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-yellow-50 text-yellow-700 border-yellow-200'}`}>
+                            {message.confidence === 'Säker' ? 'Säker' : 'Osäker'}
+                          </span>
+                        </div>
+                      )}
                       
                       {/* Sources */}
                       {message.sources && message.sources.length > 0 && (
@@ -336,26 +443,17 @@ export default function DashboardAskPage() {
               ))
             )}
             
-            {loading && (
-              <motion.div
-                className="flex justify-start"
-                initial={{ opacity: 0, y: 20 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -20 }}
-              >
-                <div className="max-w-5xl mr-8">
-                  <div className="bg-white border border-slate-200 rounded-xl p-3">
-                    <div className="flex items-center gap-2">
-                      <div className="flex space-x-1">
-                        <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce"></div>
-                        <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: "0.1s" }}></div>
-                        <div className="w-1.5 h-1.5 bg-slate-400 rounded-full animate-bounce" style={{ animationDelay: "0.2s" }}></div>
-                      </div>
-                      <span className="text-xs text-slate-500">Tänker...</span>
-                    </div>
-                  </div>
-                </div>
-              </motion.div>
+            {(loading || error) && (
+              <LoadingMessage 
+                hasError={!!error}
+                onRetry={() => {
+                  setError(null);
+                  const lastUserMessage = messages[messages.length - 1];
+                  if (lastUserMessage?.type === "user") {
+                    handleAsk(lastUserMessage.content);
+                  }
+                }}
+              />
             )}
           </AnimatePresence>
           
