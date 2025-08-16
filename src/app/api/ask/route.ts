@@ -326,22 +326,23 @@ export async function POST(req: NextRequest) {
 			const finalChunks = reranked.slice(0, Math.max(8, Math.min(12, reranked.length)));
 			const chunkIds = finalChunks.map(c => c.id);
 			const { data: mdRows } = await supabase.from('chunks').select('id, metadata').in('id', chunkIds as string[]);
-			const mdById: Record<string, any> = {};
-			(mdRows as Array<{ id: string; metadata: Record<string, unknown> }> | null || []).forEach(r => { mdById[r.id] = r.metadata || {}; });
+			const mdById: Record<string, Record<string, unknown>> = {};
+			(mdRows as Array<{ id: string; metadata: Record<string, unknown> }> | null || []).forEach(r => { mdById[r.id] = (r.metadata as Record<string, unknown>) || {}; });
 			const sourcesIndex: SourceIndex = {};
 			const context = finalChunks.map((chunk, i) => {
 				const md = mdById[chunk.id] || {};
-				const page = typeof md.page === 'number' ? md.page : undefined;
-				const rowNo = typeof md.row_no === 'number' ? md.row_no : undefined;
-				const heading = typeof md.heading === 'string' ? md.heading : undefined;
+				const page = typeof (md.page as unknown) === 'number' ? (md.page as number) : undefined;
+				const rowNo = typeof (md.row_no as unknown) === 'number' ? (md.row_no as number) : undefined;
+				const heading = typeof (md.heading as unknown) === 'string' ? String(md.heading) : undefined;
 				const part = rowNo ? `Rad ${rowNo}` : (page ? `Sida ${page}` : (chunk.location || `Del ${i + 1}`));
 				const sourceId = `S${i + 1}`;
 				sourcesIndex[sourceId] = { doc_id: chunk.document_id, title: chunk.title, part };
-				const headerBits = [`S#=${sourceId}`, `doc_id=${chunk.document_id}`, `title="${chunk.title}"`];
+				const headerBits = [`${sourceId}`, `doc_id=${chunk.document_id}`, `title="${chunk.title}"`];
 				if (typeof page === 'number') headerBits.push(`page=${page}`);
 				if (typeof rowNo === 'number') headerBits.push(`row=${rowNo}`);
 				if (heading) headerBits.push(`heading="${heading.replace(/"/g,'\"')}"`);
-				return `[${headerBits.join('|')}]\n${chunk.content.slice(0, 2000)}`;
+				return `[${headerBits.join('|')}]
+ ${chunk.content.slice(0, 2000)}`;
 			}).join('\n\n');
 
 			const allowedIds = Object.keys(sourcesIndex);
@@ -874,7 +875,7 @@ export async function POST(req: NextRequest) {
 					/(click|klicka|select|välj|go to|gå till)/i
 				];
 				
-				let extractedSteps: string[] = [];
+				const extractedSteps: string[] = [];
 				for (const chunk of finalChunks.slice(0, 2)) {
 					const sentences = chunk.content.split(/[.!?]\s+/).filter(s => s.trim().length > 10);
 					for (const sentence of sentences) {
