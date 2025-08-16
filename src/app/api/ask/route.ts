@@ -423,37 +423,24 @@ export async function POST(req: NextRequest) {
 			return NextResponse.json(apiResponse, { headers: res.headers });
 		}
 
-		// Step 1: Skapa embeddings för frågan (både large och small). Använd large om möjligt, small för minneslagring.
-		const [questionEmbLargeResp, questionEmbSmallResp] = await Promise.all([
-			openai.embeddings.create({ model: 'text-embedding-3-large', input: question }),
-			openai.embeddings.create({ model: 'text-embedding-3-small', input: question })
-		]);
-		const questionEmbLarge = questionEmbLargeResp.data[0].embedding as number[];
-		const questionEmbSmall = questionEmbSmallResp.data[0].embedding as number[];
-		// Vi lagrar alltid small i org-minnet (DB kolumn vector(1536))
-		const memoryEmbeddingVec: number[] = questionEmbSmall;
+		// Step 1: Skapa embeddings för frågan med text-embedding-3-large (3072 dimensions)
+		const questionEmbResp = await openai.embeddings.create({ model: 'text-embedding-3-large', input: question });
+		const questionEmb = questionEmbResp.data[0].embedding as number[];
+		// Vi lagrar large embeddings i org-minnet (DB kolumn vector(3072))
+		const memoryEmbeddingVec: number[] = questionEmb;
 
-		// Step 2: Sök efter liknande frågor i org_question_memory med dimension-fallback
+		// Step 2: Sök efter liknande frågor i org_question_memory
 		let similarQuestions: SimilarQuestion[] | null = null;
-		{
-			const resultLarge = await supabase.rpc('match_org_questions', {
-				query_embedding: questionEmbLarge,
-				org_id_param: orgId,
-				match_count: 3,
-				min_similarity: 0.8
-			}) as { data: SimilarQuestion[] | null; error: { message?: string } | null };
-			if (resultLarge.error && (resultLarge.error.message || '').includes('different vector dimensions')) {
-				const resultSmall = await supabase.rpc('match_org_questions', {
-					query_embedding: questionEmbSmall,
-					org_id_param: orgId,
-					match_count: 3,
-					min_similarity: 0.8
-				}) as { data: SimilarQuestion[] | null; error: { message?: string } | null };
-				similarQuestions = resultSmall.data;
-			} else {
-				similarQuestions = resultLarge.data;
-			}
+		const result = await supabase.rpc('match_org_questions', {
+			query_embedding: questionEmb,
+			org_id_param: orgId,
+			match_count: 3,
+			min_similarity: 0.8
+		}) as { data: SimilarQuestion[] | null; error: { message?: string } | null };
+		if (result.error) {
+			console.error('match_org_questions error:', result.error);
 		}
+		similarQuestions = result.data;
 
 		// Step 3: Kontrollera om vi har ett bra tidigare svar att återanvända
 		if (similarQuestions && similarQuestions.length > 0) {
@@ -515,7 +502,6 @@ export async function POST(req: NextRequest) {
 
 		// Helpers
 		type RpcChunksResult = { data: RPCMatch[] | null; error: { message?: string } | null };
-		let useSmallVectors = false; // toggled on first dimension mismatch
 
 		async function rpcMatchChunks(embeddingVec: number[]): Promise<RpcChunksResult> {
 			const result = await supabase.rpc('match_chunks', { query_embedding: embeddingVec, match_count: RAG_MMR_K }) as RpcChunksResult;
@@ -529,16 +515,9 @@ export async function POST(req: NextRequest) {
 			let bestScore = -Infinity;
 
 			for (let i = 0; i < subQs.length; i++) {
-				// Prefer large embeddings, fallback to small if dimension mismatch is detected
-				let subEmb = (await openai.embeddings.create({ model: useSmallVectors ? 'text-embedding-3-small' : 'text-embedding-3-large', input: subQs[i] })).data[0].embedding as number[];
-				let { data: subMatches, error: rpcErr } = await rpcMatchChunks(subEmb);
-				if (rpcErr && (rpcErr.message || '').includes('different vector dimensions')) {
-					useSmallVectors = true;
-					subEmb = (await openai.embeddings.create({ model: 'text-embedding-3-small', input: subQs[i] })).data[0].embedding as number[];
-					const retry = await rpcMatchChunks(subEmb);
-					subMatches = retry.data;
-					rpcErr = retry.error;
-				}
+				// Use large embeddings (3072 dimensions)
+				const subEmb = (await openai.embeddings.create({ model: 'text-embedding-3-large', input: subQs[i] })).data[0].embedding as number[];
+				const { data: subMatches, error: rpcErr } = await rpcMatchChunks(subEmb);
 				if (rpcErr) { console.error(`match_chunks RPC error for sub-question ${i}:`, rpcErr); }
 				if (!subMatches || subMatches.length === 0) continue;
 
