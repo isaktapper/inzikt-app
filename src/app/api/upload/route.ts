@@ -143,7 +143,7 @@ export async function POST(req: NextRequest) {
         // NEW: Standardize embedding model here
         const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
         const rowContents = chunkPayloads.map(c => c.content);
-        const embResp = await openai.embeddings.create({ model: 'text-embedding-3-large', input: rowContents });
+        const embResp = await openai.embeddings.create({ model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small', input: rowContents });
         const embeddings = embResp.data.map(d => d.embedding as number[]);
 
         // Insert chunks with per-row metadata alignment
@@ -186,7 +186,7 @@ export async function POST(req: NextRequest) {
         }
         const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
         const contents = chunks.map(c => c.content);
-        const embResp = await openai.embeddings.create({ model: 'text-embedding-3-large', input: contents });
+        const embResp = await openai.embeddings.create({ model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small', input: contents });
         const embeddings = embResp.data.map(d => d.embedding as number[]);
 
         const rows = chunks.map((ch, i) => ({

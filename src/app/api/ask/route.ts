@@ -423,8 +423,8 @@ export async function POST(req: NextRequest) {
 			return NextResponse.json(apiResponse, { headers: res.headers });
 		}
 
-		// Step 1: Skapa embeddings för frågan med text-embedding-3-large (3072 dimensions)
-		const questionEmbResp = await openai.embeddings.create({ model: 'text-embedding-3-large', input: question });
+		// Step 1: Skapa embeddings för frågan med konfigurerad modell
+		const questionEmbResp = await openai.embeddings.create({ model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small', input: question });
 		const questionEmb = questionEmbResp.data[0].embedding as number[];
 		// Vi lagrar large embeddings i org-minnet (DB kolumn vector(3072))
 		const memoryEmbeddingVec: number[] = questionEmb;
@@ -515,8 +515,8 @@ export async function POST(req: NextRequest) {
 			let bestScore = -Infinity;
 
 			for (let i = 0; i < subQs.length; i++) {
-				// Use large embeddings (3072 dimensions)
-				const subEmb = (await openai.embeddings.create({ model: 'text-embedding-3-large', input: subQs[i] })).data[0].embedding as number[];
+				// Use configured embedding model
+				const subEmb = (await openai.embeddings.create({ model: process.env.EMBEDDING_MODEL || 'text-embedding-3-small', input: subQs[i] })).data[0].embedding as number[];
 				const { data: subMatches, error: rpcErr } = await rpcMatchChunks(subEmb);
 				if (rpcErr) { console.error(`match_chunks RPC error for sub-question ${i}:`, rpcErr); }
 				if (!subMatches || subMatches.length === 0) continue;
