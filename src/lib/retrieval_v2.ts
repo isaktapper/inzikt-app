@@ -18,6 +18,10 @@ type SupabaseClient = ReturnType<typeof createSupabaseServer>['supabase'];
 
 export async function denseSearch(params: { supabase: SupabaseClient; queryEmbedding: number[]; topK?: number }): Promise<SearchResult[]> {
 	const { supabase, queryEmbedding, topK = 50 } = params;
+	// Ensure we have 3072 dimensions for text-embedding-3-large
+	if (queryEmbedding.length !== 3072) {
+		console.warn(`Expected 3072 dimensions, got ${queryEmbedding.length}`);
+	}
 	const { data, error } = await (supabase as unknown as { rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: DenseRow[] | null; error: { message?: string } | null }> }).rpc('match_chunks', { query_embedding: queryEmbedding, match_count: topK });
 	if (error) {
 		console.error('denseSearch error:', error);
@@ -75,7 +79,7 @@ export async function hybridRetrieve(params: { supabase: SupabaseClient; openai:
 	const isSv = /(å|ä|ö|\boch\b|\bär\b|\bför\b)/.test(q);
 	const languages = isSv ? ['sv','en'] : ['en','sv'];
 
-	// obtain embeddings with standard model
+	// obtain embeddings with standard model (3072 dimensions)
 	const emb = (await openai.embeddings.create({ model: 'text-embedding-3-large', input: question })).data[0].embedding as number[];
 
 	const [dense, lex] = await Promise.all([
