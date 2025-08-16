@@ -34,3 +34,17 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+# RAG V2
+
+- Feature flag: set `RAG_V2=true` in environment to enable the new retrieval pipeline.
+- Modules:
+  - `src/lib/chunking.ts`: token-based chunking with overlap, heading detection, CSV per-row chunking, lightweight language detection stored in metadata.
+  - `src/lib/retrieval_v2.ts`: hybrid retrieval (dense via `match_chunks`, lexical via `match_chunks_bm25`), language-aware, RRF fusion, subquery handling.
+  - `src/lib/rerank_v2.ts`: lightweight LLM-based reranker returning top-N chunks.
+- API:
+  - Upload (`/api/upload/route.ts`) uses `chunking.ts` and standardizes on `text-embedding-3-large` for embeddings.
+  - Ask (`/api/ask/route.ts`) branches on `RAG_V2` and uses strict JSON answer contract with citations guard.
+- Supabase migrations:
+  - `supabase/migrations/20250818_bm25_chunks.sql` adds tsvector columns, indexes, and RPC `match_chunks_bm25`.
+- Logging (RAG_V2): `dense_top`, `lexical_top`, `rrf_merged`, `rerank_in`, `rerank_out`, `final_used_sources`, `guard_mode`.
